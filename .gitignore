@@ -1,0 +1,11 @@
+.DS_Store
+.obsidian/
+.env
+.env.*
+node_modules/
+data.json
+*.pending
+记录/
+周页/
+附件/
+20_Areas/

@@ -74,6 +74,18 @@ function planSections(body) {
   return sections;
 }
 
+function planDeletionEnd(lines, index) {
+  let end = index + 1;
+  for (let i = end; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    // An attached block needs at least two columns of indentation.
+    if (!/^(?: {2}| ?\t)/.test(line)) break;
+    end = i + 1;
+  }
+  return end;
+}
+
 function updatePlan(body, week, values, task) {
   const dates = planDates(week);
   const position = dates.indexOf(values.section);
@@ -176,10 +188,55 @@ if (require.main === module) {
 } else {
   const {Plugin, MarkdownRenderChild, Modal, TFile, TFolder} = require('obsidian');
 
+  function editActions(modal, form, label, save, remove, warning) {
+    const status = form.createDiv({attr: {role: 'status'}});
+    const actions = form.createDiv('week-journal-plan-actions');
+    const del = actions.createEl('button', {text: '删除', cls: 'mod-warning', attr: {type: 'button'}});
+    const cancel = actions.createEl('button', {text: '取消', attr: {type: 'button'}});
+    const submit = actions.createEl('button', {text: `保存${label}`, cls: 'mod-cta', attr: {type: 'submit'}});
+    const confirmation = form.createDiv();
+    confirmation.hidden = true;
+    confirmation.createEl('p', {text: warning});
+    const choices = confirmation.createDiv('week-journal-plan-actions');
+    const back = choices.createEl('button', {text: '返回编辑', attr: {type: 'button'}});
+    const confirm = choices.createEl('button', {text: '确认删除', cls: 'mod-warning', attr: {type: 'button'}});
+
+    const run = async operation => {
+      const buttons = [del, cancel, submit, back, confirm];
+      buttons.forEach(button => { button.disabled = true; });
+      status.setText('');
+      try {
+        await operation();
+        modal.close();
+      } catch (error) {
+        status.setText(error.message);
+      } finally {
+        buttons.forEach(button => { button.disabled = false; });
+      }
+    };
+    del.onclick = () => {
+      actions.style.display = 'none';
+      confirmation.hidden = false;
+      back.focus();
+    };
+    back.onclick = () => {
+      confirmation.hidden = true;
+      actions.style.display = '';
+      del.focus();
+    };
+    confirm.onclick = () => run(remove);
+    cancel.onclick = () => modal.close();
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (submit.disabled || !confirmation.hidden) return;
+      return run(save);
+    };
+  }
+
   class PlanModal extends Modal {
-    constructor(app, week, section, task, savePlan) {
+    constructor(app, week, section, task, savePlan, deletePlan) {
       super(app);
-      Object.assign(this, {week, section, task, savePlan});
+      Object.assign(this, {week, section, task, savePlan, deletePlan});
     }
 
     onOpen() {
@@ -195,30 +252,15 @@ if (require.main === module) {
       section.value = this.section;
       const completion = field('已完成', 'input', {attr: {type: 'checkbox'}});
       completion.checked = this.task.done;
-      const status = form.createDiv({attr: {role: 'status'}});
-      const actions = form.createDiv('week-journal-plan-actions');
-      const cancel = actions.createEl('button', {text: '取消', attr: {type: 'button'}});
-      cancel.onclick = () => this.close();
-      const submit = actions.createEl('button', {text: '保存计划', cls: 'mod-cta', attr: {type: 'submit'}});
-      form.onsubmit = async event => {
-        event.preventDefault();
-        if (submit.disabled) return;
-        submit.disabled = cancel.disabled = true;
-        try {
-          await this.savePlan({section: section.value, text: input.value, done: completion.checked});
-          this.close();
-        } catch (error) {
-          status.setText(error.message);
-          submit.disabled = cancel.disabled = false;
-        }
-      };
+      editActions(this, form, '计划', () => this.savePlan({section: section.value, text: input.value, done: completion.checked}),
+        this.deletePlan, '确定从周计划中删除这条计划及其附注？');
     }
   }
 
   class NoteModal extends Modal {
-    constructor(app, original, saveNote) {
+    constructor(app, original, saveNote, deleteNote) {
       super(app);
-      Object.assign(this, {original, saveNote});
+      Object.assign(this, {original, saveNote, deleteNote});
     }
 
     onOpen() {
@@ -226,24 +268,10 @@ if (require.main === module) {
       const form = this.contentEl.createEl('form', {cls: 'week-journal-note-form'});
       const input = form.createEl('textarea', {attr: {rows: '6', required: '', 'aria-label': '随手记正文'}});
       input.value = this.original;
-      const status = form.createDiv({attr: {role: 'status'}});
-      const actions = form.createDiv('week-journal-plan-actions');
-      const cancel = actions.createEl('button', {text: '取消', attr: {type: 'button'}});
-      cancel.onclick = () => this.close();
-      const submit = actions.createEl('button', {text: '保存随手记', cls: 'mod-cta', attr: {type: 'submit'}});
-      form.onsubmit = async event => {
-        event.preventDefault();
-        if (submit.disabled) return;
-        submit.disabled = cancel.disabled = true;
-        try {
-          if (!input.value.trim()) throw new Error('请输入随手记正文。');
-          if (input.value !== this.original) await this.saveNote(input.value);
-          this.close();
-        } catch (error) {
-          status.setText(error.message);
-          submit.disabled = cancel.disabled = false;
-        }
-      };
+      editActions(this, form, '随手记', async () => {
+        if (!input.value.trim()) throw new Error('请输入随手记正文。');
+        if (input.value !== this.original) await this.saveNote(input.value);
+      }, this.deleteNote, '确定将这条随手记移到 Vault 回收站？附件文件会保留。');
     }
   }
 
@@ -494,7 +522,17 @@ if (require.main === module) {
         const sections = planSections(plan);
         const lines = plan.split(/\r?\n/);
         const editItem = (section, task) => new PlanModal(this.app, week, section, task,
-          values => this.savePlan(week, planPath, plan, values, task)).open();
+          values => this.savePlan(week, planPath, plan, values, task), async () => {
+            const vault = this.app.vault;
+            if (vault.getAbstractFileByPath(planPath) !== planFile) throw new Error('找不到原周计划，请重新打开工作台。');
+            await vault.process(planFile, current => {
+              if (current !== plan) throw new Error('周计划已更新，请重新打开后再删除。');
+              const remaining = current.split(/\r?\n/);
+              remaining.splice(task.index, planDeletionEnd(remaining, task.index) - task.index);
+              return remaining.join(current.includes('\r\n') ? '\r\n' : '\n');
+            });
+            await this.refresh();
+          }).open();
         const openPlan = async () => {
           try {
             let file = this.app.vault.getAbstractFileByPath(planPath);
@@ -581,6 +619,7 @@ if (require.main === module) {
             note.createEl('summary', {text: time ? `${time.slice(0,5)} · 随手记` : '随手记'});
             if (body) {
               const edit = note.createEl('button', {cls: 'week-journal-original', text: original || '添加正文', attr: {type: 'button', title: '编辑随手记'}});
+              const path = file.path;
               edit.onclick = () => new NoteModal(this.app, original, async text => {
                 await this.app.vault.process(file, current => {
                   if (current !== content) throw new Error('随手记已更新，请重新打开后再编辑。');
@@ -590,6 +629,14 @@ if (require.main === module) {
                   const terminator = /\r?\n$/.test(body[2]) ? newline : '';
                   return current.slice(0, start) + quoted + terminator + current.slice(start + body[2].length);
                 });
+                await this.refresh();
+              }, async () => {
+                const vault = this.app.vault;
+                if (vault.getAbstractFileByPath(path) !== file || (await vault.read(file)) !== content || file.path !== path) {
+                  throw new Error('随手记已更新，请重新打开后再删除。');
+                }
+                await vault.trash(file, false);
+                if (vault.getAbstractFileByPath(path) === file) throw new Error('未能移到回收站，请重试。');
                 await this.refresh();
               }).open();
             } else {
